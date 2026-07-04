@@ -13,5 +13,8 @@ categories = ["command-line-utilities", "development-tools"]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 colored_json = "5"
+jaq-core = "3.1"
+jaq-json = "2"
+jaq-std = "3"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-std", "io-util"] }

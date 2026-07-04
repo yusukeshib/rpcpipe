@@ -13,14 +13,41 @@ your client  <--stdin/stdout (verbatim)-->  rpcpipe  <--spawn-->  child (e.g. pi
                                                +--> stderr: pretty, direction-labelled view
 ```
 
-## Usage
+## Modes
+
+### Proxy — `rpcpipe [OPTIONS] -- <command> [args...]`
+
+Spawns the child and sits in the middle. Bytes on stdin/stdout are forwarded to
+and from the child untouched; a human-readable copy goes to **stderr**, labelled
+by direction (`▶ in ` client→child, `◀ out` child→client).
 
 ```sh
-rpcpipe [OPTIONS] -- <command> [args...]
-
 rpcpipe -- pi --mode rpc
 rpcpipe --framing content-length -- rust-analyzer
-rpcpipe --output compact -- some-mcp-server
+```
+
+### Filter — `... | rpcpipe [OPTIONS]`
+
+No child; reads a framed JSON stream on **stdin** and writes to **stdout**, like
+`jq`. rpcpipe stays schema-agnostic — any app-specific formatting is a jq
+program passed via `--jq`. Each output value prints one per line: strings raw
+(like `jq -r`), everything else as compact JSON.
+
+```sh
+# generic pretty-print
+some-json-rpc-server | rpcpipe --output compact
+
+# turn pi's event stream into a readable transcript (pi knowledge lives in the
+# jq program, not in rpcpipe)
+pi --mode json @prompt.md | rpcpipe --jq '
+  if .type=="message_end" and .message.role=="assistant" then
+    (.message.content[] | if .type=="text" then .text
+                          elif .type=="thinking" then "\u001b[2m\(.thinking)\u001b[0m"
+                          else empty end)
+  elif .type=="tool_execution_start" then "\u001b[33m▸ \(.toolName)\u001b[0m \(.args|tojson)"
+  elif .type=="tool_execution_end"   then "  \((.result.content//[]|map(.text//"")|join(""))|gsub("\\s+";" "))"
+  elif .type=="agent_end" then "\u001b[32m── done ──\u001b[0m"
+  else empty end'
 ```
 
 ### Options
@@ -28,12 +55,12 @@ rpcpipe --output compact -- some-mcp-server
 | Flag | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `--framing` | `jsonl`, `content-length` | `jsonl` | Wire framing. `jsonl` = newline-delimited (MCP stdio, pi, NDJSON); `content-length` = header framing (LSP/DAP/BSP). |
-| `--output` | `pretty`, `compact`, `raw` | `pretty` | How intercepted frames are rendered on stderr. |
-| `-q`, `--quiet` | | off | Pure passthrough; render nothing. |
+| `--jq` | jq program | — | Filter mode only. Transform each frame through a jq program (via the `jaq` engine). |
+| `--output` | `pretty`, `compact`, `raw` | `pretty` | Generic renderer used when `--jq` is absent. |
+| `-q`, `--quiet` | | off | Proxy mode only: pure passthrough, render nothing. |
 
-Rendered frames are labelled by direction: `▶ in ` (client → child) and
-`◀ out` (child → client). Pretty output is colorized when stderr is a TTY and
-plain otherwise. Bytes on stdout/stdin are always forwarded untouched.
+Pretty output is colorized when a TTY is attached and plain otherwise. In proxy
+mode, bytes on stdin/stdout are always forwarded untouched.
 
 ## Build
 

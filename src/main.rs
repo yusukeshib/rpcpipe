@@ -1,15 +1,25 @@
 //! rpcpipe — a transparent pretty-printer / proxy for stdio JSON-RPC and JSONL.
 //!
-//! It spawns a child process and sits in the middle: your real client talks to
-//! rpcpipe over stdin/stdout, and rpcpipe forwards every byte to/from the child
-//! *verbatim* (so the protocol is never corrupted) while rendering a
-//! human-readable copy of the traffic to stderr.
+//! Two modes, chosen by whether a `-- <command>` is given:
 //!
-//!     rpcpipe [OPTIONS] -- <command> [args...]
+//! * **Proxy** (`rpcpipe [OPTIONS] -- <command> [args...]`): spawns the child
+//!   and sits in the middle. Your real client talks to rpcpipe over
+//!   stdin/stdout; rpcpipe forwards every byte to/from the child *verbatim*
+//!   (protocol never corrupted) while rendering a human-readable copy of the
+//!   traffic to **stderr**.
+//!
 //!     rpcpipe -- pi --mode rpc
 //!     rpcpipe --framing content-length -- rust-analyzer
+//!
+//! * **Filter** (`... | rpcpipe [OPTIONS]`): no child. Reads a framed JSON
+//!   stream on **stdin** and writes to **stdout**, like `jq`. Any
+//!   app-specific formatting is expressed as a jq program via `--jq` — rpcpipe
+//!   itself stays schema-agnostic:
+//!
+//!     pi --mode json @prompt.md | rpcpipe --jq '<program>'
 
 mod framing;
+mod jq;
 mod render;
 
 use std::process::Stdio;
@@ -34,23 +44,72 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Framing::Jsonl)]
     framing: Framing,
 
-    /// How to render intercepted frames on stderr.
+    /// Transform each frame through a jq program (output: strings raw, else
+    /// compact JSON). Schema-specific formatting lives here, not in rpcpipe.
+    /// Filter mode only.
+    #[arg(long)]
+    jq: Option<String>,
+
+    /// Style for the generic renderer (when `--jq` is not given).
     #[arg(long, value_enum, default_value_t = Output::Pretty)]
     output: Output,
 
-    /// Pure passthrough: forward bytes but render nothing.
+    /// Proxy mode only: forward bytes but render nothing.
     #[arg(short, long)]
     quiet: bool,
 
-    /// The command to run, e.g. `-- pi --mode rpc`.
-    #[arg(last = true, required = true)]
+    /// Command to proxy, e.g. `-- pi --mode rpc`. Omit to run as a
+    /// stdin -> stdout filter.
+    #[arg(last = true)]
     command: Vec<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.command.is_empty() {
+        run_filter(cli).await
+    } else {
+        if cli.jq.is_some() {
+            anyhow::bail!("--jq is only supported in filter mode (drop the `-- <command>`)");
+        }
+        run_proxy(cli).await
+    }
+}
 
+/// Filter mode: stdin (framed JSON) -> stdout (rendered / jq-transformed).
+async fn run_filter(cli: Cli) -> Result<()> {
+    let program = match &cli.jq {
+        Some(code) => Some(jq::Program::compile(code)?),
+        None => None,
+    };
+
+    let mut reader = FrameReader::new(tokio::io::stdin(), cli.framing);
+    let mut out = tokio::io::stdout();
+    while let Some((_, payload)) = reader.next_frame().await? {
+        match &program {
+            Some(prog) => {
+                for line in prog.run(&payload) {
+                    out.write_all(line.as_bytes()).await?;
+                    out.write_all(b"\n").await?;
+                }
+            }
+            None => {
+                let body = render(&payload, cli.output);
+                if !body.is_empty() {
+                    out.write_all(body.as_bytes()).await?;
+                    out.write_all(b"\n").await?;
+                }
+            }
+        }
+        out.flush().await?;
+    }
+    Ok(())
+}
+
+/// Proxy mode: spawn the child and pump both directions verbatim, rendering a
+/// copy to stderr.
+async fn run_proxy(cli: Cli) -> Result<()> {
     let (program, args) = cli
         .command
         .split_first()
@@ -67,7 +126,6 @@ async fn main() -> Result<()> {
     let child_stdin = child.stdin.take().expect("piped stdin");
     let child_stdout = child.stdout.take().expect("piped stdout");
 
-    // client -> child
     let up = tokio::spawn(pump(
         tokio::io::stdin(),
         child_stdin,
@@ -76,7 +134,6 @@ async fn main() -> Result<()> {
         cli.output,
         cli.quiet,
     ));
-    // child -> client
     let down = tokio::spawn(pump(
         child_stdout,
         tokio::io::stdout(),
@@ -87,12 +144,8 @@ async fn main() -> Result<()> {
     ));
 
     let status = child.wait().await.context("waiting for child")?;
-
-    // The downstream pump ends at child EOF; the upstream one may still be
-    // parked on our stdin. Abort both and exit with the child's code.
     up.abort();
     down.abort();
-
     std::process::exit(status.code().unwrap_or(0));
 }
 
@@ -114,9 +167,27 @@ where
         dst.write_all(&raw).await?;
         dst.flush().await?;
         if !quiet {
-            render(&payload, dir, output);
+            let body = render(&payload, output);
+            if !body.is_empty() {
+                eprintln!("{}", label_lines(dir, &body));
+            }
         }
     }
     dst.shutdown().await.ok();
     Ok(())
+}
+
+/// Prefix the first line with the direction label; indent continuation lines.
+fn label_lines(dir: Dir, body: &str) -> String {
+    let label = dir.label();
+    let mut lines = body.lines();
+    let mut out = match lines.next() {
+        Some(first) => format!("{label} {first}"),
+        None => return String::new(),
+    };
+    for line in lines {
+        out.push_str("\n       ");
+        out.push_str(line);
+    }
+    out
 }

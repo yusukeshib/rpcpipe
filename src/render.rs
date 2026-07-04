@@ -1,4 +1,4 @@
-//! Side-channel rendering of intercepted frames to stderr.
+//! Generic, schema-agnostic rendering of intercepted frames.
 
 use std::io::IsTerminal;
 
@@ -21,7 +21,7 @@ pub enum Dir {
 }
 
 impl Dir {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Dir::ToServer => "\u{25b6} in ",
             Dir::ToClient => "\u{25c0} out",
@@ -29,37 +29,22 @@ impl Dir {
     }
 }
 
-/// Render one frame's payload to stderr. Never panics; on parse failure it
-/// echoes the raw bytes so nothing is silently dropped.
-pub fn render(payload: &[u8], dir: Dir, output: Output) {
-    let label = dir.label();
-
+/// Render one frame's payload into a (possibly multi-line) string. Returns an
+/// empty string when the frame should be skipped. Never panics.
+pub fn render(payload: &[u8], output: Output) -> String {
     let value: Option<serde_json::Value> = match output {
         Output::Raw => None,
         _ => serde_json::from_slice(payload).ok(),
     };
 
     match (output, value) {
-        (Output::Raw, _) | (_, None) => {
-            eprintln!("{label} {}", String::from_utf8_lossy(payload).trim_end());
-        }
-        (Output::Compact, Some(v)) => {
-            eprintln!("{label} {v}");
-        }
+        (Output::Raw, _) | (_, None) => String::from_utf8_lossy(payload).trim_end().to_string(),
+        (Output::Compact, Some(v)) => v.to_string(),
         (Output::Pretty, Some(v)) => {
-            let body = if std::io::stderr().is_terminal() {
-                colored_json::to_colored_json_auto(&v)
-                    .unwrap_or_else(|_| v.to_string())
+            if std::io::stdout().is_terminal() || std::io::stderr().is_terminal() {
+                colored_json::to_colored_json_auto(&v).unwrap_or_else(|_| v.to_string())
             } else {
                 serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
-            };
-            // Prefix only the first line; indent continuation lines to align.
-            let mut lines = body.lines();
-            if let Some(first) = lines.next() {
-                eprintln!("{label} {first}");
-                for line in lines {
-                    eprintln!("       {line}");
-                }
             }
         }
     }
