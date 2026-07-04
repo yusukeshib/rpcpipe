@@ -50,6 +50,11 @@ struct Cli {
     #[arg(long)]
     jq: Option<String>,
 
+    /// Like `--jq`, but read the program from a file (keeps long programs out
+    /// of quoting-sensitive config strings). Ignored if `--jq` is also given.
+    #[arg(long, value_name = "PATH")]
+    jq_file: Option<std::path::PathBuf>,
+
     /// Style for the generic renderer (when `--jq` is not given).
     #[arg(long, value_enum, default_value_t = Output::Pretty)]
     output: Output,
@@ -70,8 +75,8 @@ async fn main() -> Result<()> {
     if cli.command.is_empty() {
         run_filter(cli).await
     } else {
-        if cli.jq.is_some() {
-            anyhow::bail!("--jq is only supported in filter mode (drop the `-- <command>`)");
+        if cli.jq.is_some() || cli.jq_file.is_some() {
+            anyhow::bail!("--jq/--jq-file is only supported in filter mode (drop the `-- <command>`)");
         }
         run_proxy(cli).await
     }
@@ -79,7 +84,15 @@ async fn main() -> Result<()> {
 
 /// Filter mode: stdin (framed JSON) -> stdout (rendered / jq-transformed).
 async fn run_filter(cli: Cli) -> Result<()> {
-    let program = match &cli.jq {
+    let jq_src = match (&cli.jq, &cli.jq_file) {
+        (Some(code), _) => Some(code.clone()),
+        (None, Some(path)) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading --jq-file {}", path.display()))?,
+        ),
+        (None, None) => None,
+    };
+    let program = match &jq_src {
         Some(code) => Some(jq::Program::compile(code)?),
         None => None,
     };
